@@ -204,16 +204,26 @@ pub fn build_normalized_card_states(envelope: &Value) -> Value {
     })
 }
 
-pub async fn handle_local_cli_ping(
-    axum::Extension(rt): axum::Extension<std::sync::Arc<crate::LlmRuntime>>,
-    Json(req): Json<CliPingRequest>,
-) -> Response {
+/// Probe loopback ports (same intent as `arunika-engine`'s `open_loopback_ports`).
+async fn open_loopback_ports(ports: &[u16], timeout: Duration) -> Vec<u16> {
+    let mut open = Vec::new();
+    for &port in ports {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(Ok(_stream)) = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+            open.push(port);
+        }
+    }
+    open
+}
+
+pub async fn handle_local_cli_ping(Json(req): Json<CliPingRequest>) -> Response {
     let started = Instant::now();
-    let open_ports = rt
-        .host()
-        .open_loopback_ports(&[LOCAL_CLI_BRIDGE_PORT, 20128], Duration::from_millis(250))
-        .await;
-    let bridge_running = open_ports.contains(&LOCAL_CLI_BRIDGE_PORT) || true;
+    let open_ports = open_loopback_ports(
+        &[LOCAL_CLI_BRIDGE_PORT, 20128],
+        Duration::from_millis(250),
+    )
+    .await;
+    let bridge_running = open_ports.contains(&LOCAL_CLI_BRIDGE_PORT);
     let nine_router_running = open_ports.contains(&20128);
 
     let (success, message) = evaluate_cli_ping(
