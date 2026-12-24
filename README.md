@@ -25,8 +25,8 @@ cargo build
 cargo test
 ```
 
-Tests: 28 library unit tests, 1 binary arg test, 4 auth API integration tests, and 1 bridge
-end-to-end test (34 total). The Python example can be tested against the standalone binary as
+Tests: 35 library unit tests, 1 binary arg test, 4 auth API integration tests, and 1 bridge
+end-to-end test (41 total). The Python example can be tested against the standalone binary as
 well.
 
 ## Run
@@ -77,6 +77,18 @@ Profile OAuth: `GET /api/oauth/:provider/start|result|callback` (`google`, `gith
 
 Bridge: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`.
 
+### Model routing
+
+- `kiro/*` goes to Kiro; `opencode/*`, `big-pickle`, `*-free` go to OpenCode.
+- `gemini-*`, `gpt-oss-*`, `*-agy`, `*-thinking`, and IDs present in Antigravity's live model
+  list go to Antigravity.
+- Bare `claude-*` IDs are disambiguated using Antigravity's known models and the configured
+  active CLI: `claude-opus-5-5-high` after `--login antigravity` reaches Antigravity, while
+  Claude Code IDs such as `claude-sonnet-4-6` stay on Claude.
+- Explicit prefixes `antigravity/<model>` and `claude/<model>` override the routing above.
+- When Antigravity is connected, `/v1/models` lists its live/persisted models (Gemini first
+  when available), and `connect` without an explicit model picks a Gemini default.
+
 ### Auth behaviour
 
 - Browser `Origin` headers from non-loopback origins are rejected with `403`.
@@ -100,6 +112,9 @@ python examples/chatbot.py --model kiro/claude-haiku-4.5
 
 - `src/provider/cli_diagnostics.rs`: `handle_local_cli_ping` no longer depends on Arunika's
   `LlmRuntime` axum extension; it probes loopback ports (`20188`, `20128`) directly.
+- `src/bridge/mod.rs`: model routing no longer sends Antigravity's bare `claude-*` models to
+  Claude Code, and `/v1/models` exposes live/persisted Antigravity models; `src/provider/local_cli.rs`
+  prefers a Gemini model as the default Antigravity `connect` model.
 - `src/server.rs` and `src/main.rs` are new: Basic-auth/origin middleware modelled on Arunika's
   `cors_and_auth_middleware` (without remote-access pairing) and the binary entrypoint.
 - `src/provider/mod.rs` mounts only the auth-related routes (the catalog/cloud/config UI routes

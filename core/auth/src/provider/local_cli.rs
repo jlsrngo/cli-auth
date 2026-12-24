@@ -676,6 +676,18 @@ fn normalize_cli_target_id(raw: &str) -> &str {
     }
 }
 
+/// Default model when `connect` is called without an explicit model.
+/// Antigravity serves both Gemini and Claude models; prefer a Gemini model
+/// because Claude models there are third-party quota limited.
+fn pick_default_model(target: &str, live_models: &[String]) -> Option<String> {
+    if target == "antigravity" {
+        if let Some(gemini) = live_models.iter().find(|m| m.starts_with("gemini-")) {
+            return Some(gemini.clone());
+        }
+    }
+    live_models.first().cloned()
+}
+
 pub fn detect_active_cli_target(
     cfg: &Value,
     sources: &serde_json::Map<String, Value>,
@@ -759,7 +771,7 @@ pub async fn handle_local_cli_connect(Json(body): Json<Value>) -> Response {
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
-        .or_else(|| live_mods.first().cloned())
+        .or_else(|| pick_default_model(target, &live_mods))
         .unwrap_or_default();
     if chosen_model.is_empty() {
         return (
@@ -1218,5 +1230,27 @@ mod tests {
             " ".to_string(),
         ]);
         assert_eq!(filtered, vec!["claude-sonnet-5-5-medium", "gemini-3-flash"]);
+    }
+
+    #[test]
+    fn prefers_gemini_default_model_for_antigravity() {
+        let live = vec![
+            "claude-opus-5-5-high".to_string(),
+            "gemini-2.5-flash".to_string(),
+            "gemini-4-carbon-high".to_string(),
+        ];
+        assert_eq!(
+            pick_default_model("antigravity", &live).as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        assert_eq!(
+            pick_default_model("claude", &live).as_deref(),
+            Some("claude-opus-5-5-high")
+        );
+        assert_eq!(
+            pick_default_model("antigravity", &["claude-opus-5-5-high".to_string()]).as_deref(),
+            Some("claude-opus-5-5-high")
+        );
+        assert_eq!(pick_default_model("antigravity", &[]), None);
     }
 }

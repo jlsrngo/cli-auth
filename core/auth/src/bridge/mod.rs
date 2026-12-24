@@ -6,6 +6,8 @@ mod kiro;
 pub mod schema;
 
 use crate::cred_store::{ensure_fresh_credential, get_all_credentials};
+use crate::provider::config::read_arunika_config;
+use crate::provider::local_cli::get_cached_live_models;
 use arunika_contracts::paths::{gen_id, now_ms};
 use axum::{
     body::Body,
@@ -239,17 +241,7 @@ async fn handle_models() -> impl IntoResponse {
         }
     }
     if creds.contains_key("antigravity") {
-        for id in [
-            "gemini-3.8-pro-high",
-            "gemini-3.8-pro-low",
-            "gemini-3.8-flash-high",
-            "gemini-3.8-flash-medium",
-            "gemini-3.8-flash-low",
-            "gemini-3.8-flash-minimal",
-            "claude-sonnet-4-6-agy",
-            "claude-opus-4-6-thinking",
-            "gpt-oss-120b-medium",
-        ] {
+        for id in antigravity_models_for_listing() {
             models.push(json!({ "id": id, "object": "model", "owned_by": "antigravity-cli" }));
         }
     }
@@ -266,6 +258,173 @@ async fn handle_models() -> impl IntoResponse {
         }
     }
     Json(json!({ "object": "list", "data": models }))
+}
+
+const STATIC_ANTIGRAVITY_MODELS: &[&str] = &[
+    "gemini-3.8-pro-high",
+    "gemini-3.8-pro-low",
+    "gemini-3.8-flash-high",
+    "gemini-3.8-flash-medium",
+    "gemini-3.8-flash-low",
+    "gemini-3.8-flash-minimal",
+    "claude-sonnet-4-6-agy",
+    "claude-opus-4-6-thinking",
+    "gpt-oss-120b-medium",
+];
+
+/// Model IDs served by Claude Code directly (also listed by `/v1/models` when
+/// the `claude` source is connected). Used to disambiguate bare `claude-*`
+/// requests from Antigravity's Claude models.
+const CLAUDE_CODE_STATIC_MODELS: &[&str] = &[
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "claude-haiku-4-5",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeRoute {
+    Kiro,
+    OpenCode,
+    Antigravity,
+    Claude,
+    Codex,
+}
+
+fn normalize_cli_name(raw: &str) -> &str {
+    match raw.trim() {
+        "claude-cli" | "claude-code" | "claude" => "claude",
+        "opencode-zen" | "opencode" => "opencode",
+        "antigravity-local" | "antigravity" | "gemini-cli" => "antigravity",
+        "codex-cli" | "codex" => "codex",
+        "kiro-cli" | "kiro" => "kiro",
+        other => other,
+    }
+}
+
+fn configured_active_cli() -> Option<String> {
+    let cfg = read_arunika_config();
+    let raw = cfg.get("activeCli").and_then(|v| v.as_str())?.trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(normalize_cli_name(raw).to_string())
+    }
+}
+
+/// Model families that unambiguously belong to Antigravity.
+fn looks_like_antigravity_model(model: &str) -> bool {
+    STATIC_ANTIGRAVITY_MODELS.contains(&model)
+        || model.starts_with("gemini-")
+        || model.starts_with("gpt-oss-")
+        || model.ends_with("-agy")
+        || model.ends_with("-thinking")
+}
+
+fn is_antigravity_config_model(model: &str) -> bool {
+    looks_like_antigravity_model(model)
+        || (model.starts_with("claude-") && !CLAUDE_CODE_STATIC_MODELS.contains(&model))
+}
+
+/// Recover Antigravity models persisted in `arunika.json` (`provider.local-cli.models`)
+/// when the in-memory live-model cache is empty (e.g. right after a restart).
+fn antigravity_config_candidates(cfg: &Value) -> Vec<String> {
+    let Some(models) = cfg
+        .pointer("/provider/local-cli/models")
+        .and_then(|v| v.as_object())
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = models
+        .keys()
+        .filter(|id| is_antigravity_config_model(id))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn antigravity_known_models() -> Vec<String> {
+    if let Some(live) = get_cached_live_models("antigravity") {
+        return live;
+    }
+    if !get_all_credentials().contains_key("antigravity") {
+        return Vec::new();
+    }
+    antigravity_config_candidates(&read_arunika_config())
+}
+
+fn order_antigravity_models_for_listing(mut models: Vec<String>) -> Vec<String> {
+    models.sort_by(|a, b| {
+        let ag = a.starts_with("gemini-");
+        let bg = b.starts_with("gemini-");
+        bg.cmp(&ag).then_with(|| a.cmp(b))
+    });
+    models
+}
+
+fn antigravity_models_for_listing() -> Vec<String> {
+    let known = antigravity_known_models();
+    if !known.is_empty() {
+        return order_antigravity_models_for_listing(known);
+    }
+    order_antigravity_models_for_listing(
+        STATIC_ANTIGRAVITY_MODELS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    )
+}
+
+/// Resolve a requested model ID to `(model_for_adapter, route)`.
+///
+/// Antigravity now serves bare Claude IDs (`claude-opus-5-5-high`, ...) that
+/// share the `claude-` prefix with Claude Code models. Unless explicitly
+/// prefixed, route by Antigravity's live/known model list, the configured
+/// active CLI, and the built-in Claude Code model list.
+fn resolve_route_with(
+    requested: &str,
+    active_cli: Option<&str>,
+    antigravity_models: &[String],
+) -> (String, BridgeRoute) {
+    let requested = requested.trim();
+    if let Some(rest) = requested.strip_prefix("antigravity/") {
+        if !rest.is_empty() {
+            return (rest.to_string(), BridgeRoute::Antigravity);
+        }
+    }
+    if let Some(rest) = requested.strip_prefix("claude/") {
+        if !rest.is_empty() {
+            return (rest.to_string(), BridgeRoute::Claude);
+        }
+    }
+    if requested.starts_with("kiro/") {
+        return (requested.to_string(), BridgeRoute::Kiro);
+    }
+    if requested.starts_with("opencode/") || requested == "big-pickle" || requested.ends_with("-free")
+    {
+        return (requested.to_string(), BridgeRoute::OpenCode);
+    }
+    if antigravity_models.iter().any(|m| m == requested)
+        || looks_like_antigravity_model(requested)
+    {
+        return (requested.to_string(), BridgeRoute::Antigravity);
+    }
+    if requested.starts_with("claude-") {
+        if active_cli == Some("antigravity")
+            && !CLAUDE_CODE_STATIC_MODELS.contains(&requested)
+        {
+            return (requested.to_string(), BridgeRoute::Antigravity);
+        }
+        return (requested.to_string(), BridgeRoute::Claude);
+    }
+    (requested.to_string(), BridgeRoute::Codex)
+}
+
+fn resolve_route(requested: &str) -> (String, BridgeRoute) {
+    let active = configured_active_cli();
+    let known = antigravity_known_models();
+    resolve_route_with(requested, active.as_deref(), &known)
 }
 
 async fn handle_chat_completions(req: Request) -> Response {
@@ -290,7 +449,7 @@ async fn handle_chat_completions(req: Request) -> Response {
         }
     };
 
-    let model = body
+    let requested_model = body
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("gpt-5.4")
@@ -299,25 +458,18 @@ async fn handle_chat_completions(req: Request) -> Response {
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let (model, route) = resolve_route(&requested_model);
     arunika_contracts::paths::log_engine("bridge", &format!("⚡ Incoming AI Request -> Model: '{}' (stream: {})", model, is_stream));
 
-    if model.starts_with("kiro/") {
-        return handle_kiro_request(body, &model, is_stream).await;
+    match route {
+        BridgeRoute::Kiro => handle_kiro_request(body, &model, is_stream).await,
+        BridgeRoute::OpenCode => handle_opencode_request(body, &model, is_stream).await,
+        BridgeRoute::Antigravity => {
+            handle_antigravity_request(body, &model, is_stream).await
+        }
+        BridgeRoute::Claude => handle_claude_request(body, &model, is_stream).await,
+        BridgeRoute::Codex => handle_codex_request(body, &model, is_stream).await,
     }
-    if model.starts_with("opencode/") || model == "big-pickle" || model.ends_with("-free") {
-        return handle_opencode_request(body, &model, is_stream).await;
-    }
-    if model.starts_with("gemini-")
-        || model.ends_with("-agy")
-        || model.ends_with("-thinking")
-        || model.starts_with("gpt-oss-")
-    {
-        return handle_antigravity_request(body, &model, is_stream).await;
-    }
-    if model.starts_with("claude-") {
-        return handle_claude_request(body, &model, is_stream).await;
-    }
-    handle_codex_request(body, &model, is_stream).await
 }
 
 pub(crate) fn parse_data_url(url: &str) -> Option<(&str, &str)> {
@@ -691,6 +843,184 @@ async fn handle_opencode_request(mut body: Value, model: &str, is_stream: bool) 
         }
 
         make_completion_response(model, full_text, tool_calls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(req: &str, active: Option<&str>, known: &[&str]) -> (String, BridgeRoute) {
+        let known: Vec<String> = known.iter().map(|s| s.to_string()).collect();
+        resolve_route_with(req, active, &known)
+    }
+
+    #[test]
+    fn routes_unambiguous_model_families() {
+        assert_eq!(
+            route("kiro/claude-haiku-4.5", None, &[]),
+            ("kiro/claude-haiku-4.5".to_string(), BridgeRoute::Kiro)
+        );
+        assert_eq!(
+            route("opencode/gpt-5-nano", None, &[]),
+            ("opencode/gpt-5-nano".to_string(), BridgeRoute::OpenCode)
+        );
+        assert_eq!(
+            route("big-pickle", None, &[]),
+            ("big-pickle".to_string(), BridgeRoute::OpenCode)
+        );
+        assert_eq!(
+            route("mimo-v2-pro-free", None, &[]),
+            ("mimo-v2-pro-free".to_string(), BridgeRoute::OpenCode)
+        );
+        for model in [
+            "gemini-3.8-pro-high",
+            "gemini-4-carbon-high",
+            "claude-sonnet-4-6-agy",
+            "claude-opus-4-6-thinking",
+            "gpt-oss-120b-medium",
+        ] {
+            assert_eq!(
+                route(model, None, &[]),
+                (model.to_string(), BridgeRoute::Antigravity),
+                "{model} should route to Antigravity"
+            );
+        }
+        for model in ["gpt-5.4", "unknown-model"] {
+            assert_eq!(
+                route(model, None, &[]),
+                (model.to_string(), BridgeRoute::Codex),
+                "{model} should route to Codex"
+            );
+        }
+    }
+
+    #[test]
+    fn routes_bare_antigravity_claude_models_by_active_cli() {
+        // After `--login antigravity`, the default model is a bare Claude ID.
+        assert_eq!(
+            route("claude-opus-5-5-high", Some("antigravity"), &[]),
+            ("claude-opus-5-5-high".to_string(), BridgeRoute::Antigravity)
+        );
+        assert_eq!(
+            route("claude-sonnet-5-5-medium", Some("antigravity"), &[]),
+            (
+                "claude-sonnet-5-5-medium".to_string(),
+                BridgeRoute::Antigravity
+            )
+        );
+        // Claude Code's own model IDs keep going to Claude even when
+        // Antigravity is the active CLI.
+        assert_eq!(
+            route("claude-sonnet-4-6", Some("antigravity"), &[]),
+            ("claude-sonnet-4-6".to_string(), BridgeRoute::Claude)
+        );
+        assert_eq!(
+            route("claude-haiku-4-5", Some("antigravity"), &[]),
+            ("claude-haiku-4-5".to_string(), BridgeRoute::Claude)
+        );
+        assert_eq!(
+            route("claude-sonnet-4-6", Some("claude"), &[]),
+            ("claude-sonnet-4-6".to_string(), BridgeRoute::Claude)
+        );
+    }
+
+    #[test]
+    fn routes_bare_antigravity_claude_models_from_known_live_list() {
+        let known = [
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-high",
+            "gemini-4-carbon-high",
+        ];
+        assert_eq!(
+            route("claude-opus-5-5-high", Some("claude"), &known),
+            ("claude-opus-5-5-high".to_string(), BridgeRoute::Antigravity)
+        );
+        assert_eq!(
+            route("claude-sonnet-5-5-high", None, &known),
+            (
+                "claude-sonnet-5-5-high".to_string(),
+                BridgeRoute::Antigravity
+            )
+        );
+        // Not in Antigravity's list -> stays on Claude Code.
+        assert_eq!(
+            route("claude-sonnet-4-6", Some("claude"), &known),
+            ("claude-sonnet-4-6".to_string(), BridgeRoute::Claude)
+        );
+    }
+
+    #[test]
+    fn explicit_prefixes_override_heuristics() {
+        assert_eq!(
+            route("antigravity/claude-opus-5-5-high", Some("claude"), &[]),
+            ("claude-opus-5-5-high".to_string(), BridgeRoute::Antigravity)
+        );
+        assert_eq!(
+            route("antigravity/claude-sonnet-4-6", Some("claude"), &[]),
+            ("claude-sonnet-4-6".to_string(), BridgeRoute::Antigravity)
+        );
+        assert_eq!(
+            route("claude/claude-opus-5-5-high", Some("antigravity"), &["claude-opus-5-5-high"]),
+            ("claude-opus-5-5-high".to_string(), BridgeRoute::Claude)
+        );
+        assert_eq!(
+            route("claude/gemini-3.8-pro-high", Some("antigravity"), &[]),
+            ("gemini-3.8-pro-high".to_string(), BridgeRoute::Claude)
+        );
+    }
+
+    #[test]
+    fn antigravity_listing_prefers_gemini_models_first() {
+        let ordered = order_antigravity_models_for_listing(vec![
+            "claude-opus-5-5-high".to_string(),
+            "gemini-4-carbon-high".to_string(),
+            "claude-sonnet-5-5-high".to_string(),
+            "gemini-2.5-flash".to_string(),
+        ]);
+        assert_eq!(
+            ordered,
+            vec![
+                "gemini-2.5-flash".to_string(),
+                "gemini-4-carbon-high".to_string(),
+                "claude-opus-5-5-high".to_string(),
+                "claude-sonnet-5-5-high".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn filters_antigravity_models_from_persisted_config() {
+        assert!(is_antigravity_config_model("gemini-3.8-flash-tiered"));
+        assert!(is_antigravity_config_model("gpt-oss-120b-medium"));
+        assert!(is_antigravity_config_model("claude-opus-5-5-high"));
+        assert!(is_antigravity_config_model("claude-sonnet-4-6-agy"));
+        assert!(!is_antigravity_config_model("claude-sonnet-4-6"));
+        assert!(!is_antigravity_config_model("claude-haiku-4-5"));
+        assert!(!is_antigravity_config_model("kiro/auto"));
+        assert!(!is_antigravity_config_model("opencode/big-pickle"));
+        assert!(!is_antigravity_config_model("gpt-5.4"));
+
+        let cfg = json!({
+            "provider": {
+                "local-cli": {
+                    "models": {
+                        "claude-sonnet-4-6": {},
+                        "claude-opus-5-5-high": {},
+                        "gemini-4-carbon-high": {},
+                        "kiro/auto": {},
+                        "gpt-5.4": {}
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            antigravity_config_candidates(&cfg),
+            vec![
+                "claude-opus-5-5-high".to_string(),
+                "gemini-4-carbon-high".to_string()
+            ]
+        );
     }
 }
 
